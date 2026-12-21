@@ -461,7 +461,15 @@ actor SegmentedCDNFetcher {
     }
 
     private func refreshURL(rejecting: URL?) async throws {
-        request.url = try await refresh(rejecting)
+        do {
+            request.url = try await refresh(rejecting)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // One failed mint must not stall the song. The resolver can still
+            // return a fresh VisionOS URL on the immediate retry.
+            request.url = try await refresh(rejecting)
+        }
         rangesOnCurrentURL = 0
     }
 }

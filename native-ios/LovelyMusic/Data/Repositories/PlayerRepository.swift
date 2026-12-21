@@ -391,6 +391,17 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 ) {
                     return ResolvedAudioCandidate(descriptor: result, client: .webRemix)
                 }
+                // A CDN refusal can blacklist VisionOS even though a fresh
+                // VisionOS URL still plays the whole song. WEB_REMIX often
+                // answers UNPLAYABLE for the same video, so retry VisionOS
+                // once before declaring the track unavailable.
+                if let recovered = try await retryVisionOSAfterLockout(
+                    videoId: videoId, quality: quality, rejected: rejected,
+                    needsPublicWebFallback: true, pendingHLS: &pendingHLS,
+                    playabilityReason: &lastPlayabilityReason
+                ) {
+                    return recovered
+                }
                 // Keep guest iOS only as a final compatibility candidate after
                 // both public sources have been tried. It shares the same
                 // bounded rejection history and never supersedes their AAC.
@@ -450,6 +461,14 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 descriptorError: &lastDescriptorError
             ) {
                 return ResolvedAudioCandidate(descriptor: result, client: .webRemix)
+            }
+
+            if let recovered = try await retryVisionOSAfterLockout(
+                videoId: videoId, quality: quality, rejected: rejected,
+                needsPublicWebFallback: false, pendingHLS: &pendingHLS,
+                playabilityReason: &lastPlayabilityReason
+            ) {
+                return recovered
             }
 
             Log.player.error("All player clients exhausted")
@@ -739,6 +758,46 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
     private func generateCPN() -> String {
         let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         return String((0..<16).compactMap { _ in chars.randomElement() }.prefix(16))
+    }
+
+    /// VisionOS was skipped because its previous media URL failed. Mint a new
+    /// one when every later client also failed, unless VisionOS itself already
+    /// declared the video unplayable during this resolve.
+    private func retryVisionOSAfterLockout(
+        videoId: String,
+        quality: AudioQuality,
+        rejected: Set<AudioCandidateClient>,
+        needsPublicWebFallback: Bool,
+        pendingHLS: inout StreamDescriptor?,
+        playabilityReason: inout String?
+    ) async throws -> ResolvedAudioCandidate? {
+        guard rejected.contains(.visionOS) else { return nil }
+        do {
+            guard let descriptor = try await extractHLSDescriptor(
+                videoId: videoId, quality: quality
+            ) else { return nil }
+            PlaybackDiagnostics.shared.record(.init(
+                phase: .streamResolved, client: .visionOS,
+                videoID: videoId,
+                hlsAvailable: descriptor.mimeType == "application/x-mpegURL"
+            ))
+            if needsPublicWebFallback && descriptor.mimeType == "application/x-mpegURL" {
+                pendingHLS = descriptor
+                return ResolvedAudioCandidate(descriptor: descriptor, client: .visionOS)
+            }
+            return ResolvedAudioCandidate(descriptor: descriptor, client: .visionOS)
+        } catch let failure as PlayabilityFailure {
+            if Self.isExplicitAuthenticationFailure(failure.reason) {
+                throw InnerTubeError.videoUnavailable(reason: failure.reason)
+            }
+            playabilityReason = failure.reason
+            return nil
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Log.player.warning("VisionOS retry after candidate lockout failed")
+            return nil
+        }
     }
 
     /// Prefer the full adaptive AAC asset. Only fall back to HLS when no

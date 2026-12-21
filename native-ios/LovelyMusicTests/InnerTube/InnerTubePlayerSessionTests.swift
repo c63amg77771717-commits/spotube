@@ -198,7 +198,7 @@ final class InnerTubePlayerSessionTests: XCTestCase {
             XCTAssertEqual(try bodyVisitor(player), Self.watchToken)
             let body = try XCTUnwrap(player.httpBody)
             let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-            XCTAssertNil(json["playlistId"])
+            XCTAssertTrue(json["playlistId"] is NSNull)
         }
     }
 

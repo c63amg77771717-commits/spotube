@@ -2344,12 +2344,51 @@ final class AudioEngine {
         ) else { return }
         stallBudget.noteResolveStarted()
         recordRecovery(.retryScheduled, attempt: stallBudget.resolveAttempts, delay: nil)
-        var fresh = song
-        fresh.streamURL = nil
-        fresh.streamContentLength = nil
-        loadAndPlay(
-            song: fresh, seekTo: max(0, currentTime),
-            isRecoveryReload: true, bypassLocalAudioCache: true)
+        let resumeAt = max(recoveryPosition ?? currentTime, 0)
+        let generation = loadGeneration
+        guard let resolver = streamResolver(for: song) else {
+            var fresh = song
+            fresh.streamURL = nil
+            fresh.streamContentLength = nil
+            loadAndPlay(
+                song: fresh, seekTo: resumeAt,
+                isRecoveryReload: true, bypassLocalAudioCache: true)
+            return
+        }
+        // Resolve before tearing the item down. A failed refresh must not stop
+        // a track that is still installed, and it must not publish engineError
+        // over that playback.
+        resolveTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await resolver(song.id)
+                guard !Task.isCancelled, self.loadGeneration == generation,
+                      self.currentTrack?.id == song.id else { return }
+                self.resolveTask = nil
+                var fresh = song
+                fresh.streamURL = result.url
+                fresh.streamContentLength = result.contentLength
+                self.loadAndPlay(
+                    song: fresh, seekTo: resumeAt,
+                    isRecoveryReload: true, bypassLocalAudioCache: true)
+            } catch {
+                guard !Task.isCancelled, self.loadGeneration == generation,
+                      self.currentTrack?.id == song.id else { return }
+                self.resolveTask = nil
+                self.noteResolveAttemptFinished()
+                if self.player?.currentItem != nil {
+                    self.isBuffering = true
+                    self.isPlaying = true
+                    return
+                }
+                let permanent = (error as? InnerTubeError)?.isPermanent == true
+                self.isBuffering = false
+                self.isPlaying = false
+                self.lastFailedSongId = song.id
+                self.lastErrorKind = permanent ? .permanent : .transient
+                self.lastError = error.localizedDescription
+            }
+        }
     }
 
     private func skipUnplayableTrack(reason: String) {
@@ -3764,7 +3803,9 @@ final class AudioEngine {
     }
 
     /// Re-resolves the current song's signed media URL for the segment fetcher.
-    /// A refused URL rejects its source so the resolver moves to another one.
+    /// A 403 usually means this signed URL spent its range budget, not that the
+    /// client is unusable. Mint a fresh URL first and keep the current item
+    /// playing. Reject the source only when the resolver returns that same URL.
     /// A different resource length means a different file: never splice it in;
     /// restart the stream on it at the current position instead.
     private func refreshSegmentedStreamURL(
@@ -3773,13 +3814,32 @@ final class AudioEngine {
         guard let resolver = streamResolver(for: song) else {
             throw AudioTransferIntegrityError.incompleteResource
         }
-        if let rejecting {
-            rejectPlaybackCandidate(for: song, streamURL: rejecting.absoluteString)
+        let refreshed: (url: String, contentLength: Int64?)
+        do {
+            refreshed = try await resolver(song.id)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            refreshed = try await resolver(song.id)
         }
-        let refreshed = try await resolver(song.id)
         guard loadGeneration == generation, currentTrack?.id == song.id else {
             throw CancellationError()
         }
+        if let rejecting, refreshed.url == rejecting.absoluteString {
+            rejectPlaybackCandidate(for: song, streamURL: rejecting.absoluteString)
+            let replacement = try await resolver(song.id)
+            guard loadGeneration == generation, currentTrack?.id == song.id else {
+                throw CancellationError()
+            }
+            return try adoptRefreshedStreamURL(
+                replacement, song: song, totalBytes: totalBytes)
+        }
+        return try adoptRefreshedStreamURL(refreshed, song: song, totalBytes: totalBytes)
+    }
+
+    private func adoptRefreshedStreamURL(
+        _ refreshed: (url: String, contentLength: Int64?), song: Song, totalBytes: Int64
+    ) throws -> URL {
         guard let url = URL(string: refreshed.url),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "")
         else { throw AudioTransferIntegrityError.invalidResponse }
@@ -4761,7 +4821,10 @@ final class AudioEngine {
                         statusCode: event.errorStatusCode)
                     Log.audio.error("Media request failed, status=\(event.errorStatusCode)")
                     let httpCode = abs(event.errorStatusCode)
-                    if (httpCode == 403 || httpCode == 410), self.isPlaying, self.currentTrack != nil {
+                    // The loopback proxy refreshes a refused CDN URL in place.
+                    // Reloading the whole item here stops a song that can keep playing.
+                    if (httpCode == 403 || httpCode == 410), self.isPlaying, self.currentTrack != nil,
+                       self.segmentedProxy == nil {
                         self.beginStallRecovery(reason: "http-\(httpCode)")
                     }
                 }

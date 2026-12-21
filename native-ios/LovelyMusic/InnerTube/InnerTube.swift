@@ -1125,9 +1125,16 @@ actor InnerTubeAPI {
                 throw error
             }
             hasInitializedSession = false
-            return try await sendIOSPlayerRequest(
-                videoId: videoId, playlistId: playlistId,
-                watchUserAgent: YouTubeClient.ios.userAgent, canRetryBadRequest: false)
+            do {
+                return try await sendIOSPlayerRequest(
+                    videoId: videoId, playlistId: playlistId,
+                    watchUserAgent: YouTubeClient.ios.userAgent, canRetryBadRequest: false)
+            } catch is CancellationError {
+                // The 400 is the real result. A cancelled retry must not hide it,
+                // or the resolver never records the session failure and never
+                // falls through to VisionOS.
+                throw error
+            }
         }
     }
 
@@ -1252,7 +1259,13 @@ private struct IOSPlayerBody: Encodable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(context, forKey: .context)
         try container.encode(videoId, forKey: .videoId)
-        try container.encodeIfPresent(playlistId, forKey: .playlistId)
+        if context.client.clientName == "IOS" {
+            // Authenticated IOS requests previously sent `"playlistId": null`.
+            // Omitting the key is a Build 53 change; keep the field present.
+            try container.encode(playlistId, forKey: .playlistId)
+        } else {
+            try container.encodeIfPresent(playlistId, forKey: .playlistId)
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
