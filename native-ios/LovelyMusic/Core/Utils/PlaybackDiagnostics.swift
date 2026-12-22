@@ -30,6 +30,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
                 case .resourceChanged: return .resourceChanged
                 case .invalidIndex: return .invalidIndex
                 case .durationMismatch: return .durationMismatch
+                case .rangeCapped: return .incompleteResource
                 }
             }
             return error is URLError ? .network : .other

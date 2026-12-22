@@ -342,6 +342,9 @@ final class AudioEngine {
     var onPlaybackConfirmed: ((Song) -> Void)?
     var onStreamCandidateFailure: ((String, String) -> Void)?
     var onStreamCandidateSuccess: ((String, String) -> Void)?
+    /// Direct adaptive ranges stayed refused after a fresh signature.
+    var onDirectAdaptiveRangeCap: (() -> Void)?
+    private var cappedStreamEscalationGeneration: UInt64?
     private(set) var pendingSeekTime: TimeInterval?
     private var interruptionObserver: NSObjectProtocol?
     private var mediaServicesResetObserver: NSObjectProtocol?
@@ -3670,7 +3673,12 @@ final class AudioEngine {
                     }
                 )
                 let proxy = try LoopbackSegmentProxy(totalBytes: totalBytes) { range in
-                    try await fetcher.fetch(range)
+                    do {
+                        return try await fetcher.fetch(range)
+                    } catch AudioTransferIntegrityError.rangeCapped {
+                        await self.escalateCappedDirectStream(song: song, generation: generation)
+                        throw AudioTransferIntegrityError.rangeCapped
+                    }
                 }
                 let playlistURL = try await proxy.start { mediaURI in
                     SegmentedHLSPlaylist.make(mediaURI: mediaURI, index: index, totalBytes: totalBytes)
@@ -3802,6 +3810,27 @@ final class AudioEngine {
         Log.audio.info("High-quality upgrade adopted codec=\(upgrade.codec, privacy: .public) at \(resumeAt)s")
     }
 
+    /// A loopback range refusal is recovered by refreshing or by switching to
+    /// HLS. Recording it as engineError made a still-recoverable song look dead.
+    private func recordSegmentOrMediaFailure(
+        videoID: String?, statusCode: Int?, errorCode: Int? = nil
+    ) {
+        guard segmentedProxy != nil else {
+            PlaybackDiagnostics.shared.recordMediaFailure(
+                videoID: videoID, statusCode: statusCode, errorCode: errorCode)
+            return
+        }
+        let httpStatus = statusCode.flatMap { value -> Int? in
+            guard (-599...599).contains(value) else { return nil }
+            let code = abs(value)
+            return (100...599).contains(code) ? code : nil
+        }
+        PlaybackDiagnostics.shared.record(.init(
+            phase: .audioTransferFailure, videoID: videoID, httpStatus: httpStatus,
+            transportErrorCode: errorCode, transferStage: .segment,
+            transferFailure: .incompleteResource))
+    }
+
     /// Re-resolves the current song's signed media URL for the segment fetcher.
     /// A 403 usually means this signed URL spent its range budget, not that the
     /// client is unusable. Mint a fresh URL first and keep the current item
@@ -3831,10 +3860,58 @@ final class AudioEngine {
             guard loadGeneration == generation, currentTrack?.id == song.id else {
                 throw CancellationError()
             }
+            if Self.isHLSStreamURL(replacement.url) {
+                await escalateCappedDirectStream(song: song, generation: generation)
+                throw AudioTransferIntegrityError.resourceChanged
+            }
             return try adoptRefreshedStreamURL(
                 replacement, song: song, totalBytes: totalBytes)
         }
+        if Self.isHLSStreamURL(refreshed.url) {
+            await escalateCappedDirectStream(song: song, generation: generation)
+            throw AudioTransferIntegrityError.resourceChanged
+        }
         return try adoptRefreshedStreamURL(refreshed, song: song, totalBytes: totalBytes)
+    }
+
+    /// A direct adaptive URL that still refuses the current range after it was
+    /// re-signed cannot finish the song. Switch to VisionOS HLS and continue
+    /// from the position already reached.
+    func escalateCappedDirectStream(song: Song, generation: UInt64) async {
+        guard loadGeneration == generation, currentTrack?.id == song.id, isPlaying,
+              !userInitiatedPause else { return }
+        if cappedStreamEscalationGeneration == generation { return }
+        cappedStreamEscalationGeneration = generation
+        onDirectAdaptiveRangeCap?()
+        let playerSeconds = player?.currentTime().seconds ?? 0
+        let resumeAt = max(currentTime, playerSeconds.isFinite ? playerSeconds : 0, 0)
+        recordRecovery(.engineRecovery, attempt: stallBudget.resolveAttempts, delay: nil)
+        RuntimeDiagnosticLog.shared.append(
+            "direct range capped video=\(song.id) resume=\(resumeAt)")
+        guard let resolver = streamResolver(for: song) else { return }
+        do {
+            let result = try await resolver(song.id)
+            guard loadGeneration == generation, currentTrack?.id == song.id else { return }
+            var fresh = song
+            fresh.streamURL = result.url
+            fresh.streamContentLength = result.contentLength
+            loadAndPlay(
+                song: fresh, seekTo: resumeAt,
+                isRecoveryReload: true, bypassLocalAudioCache: true)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard loadGeneration == generation, currentTrack?.id == song.id else { return }
+            if player?.currentItem != nil {
+                isBuffering = true
+                isPlaying = true
+            }
+        }
+    }
+
+    private static func isHLSStreamURL(_ url: String) -> Bool {
+        url.contains("/manifest/hls") || url.hasSuffix(".m3u8")
+            || URL(string: url)?.pathExtension.lowercased() == "m3u8"
     }
 
     private func adoptRefreshedStreamURL(
@@ -4009,6 +4086,9 @@ final class AudioEngine {
         resumePlayback(refreshSession: !self.playbackSessionEngaged)
         applyAudioProcessing()
         recoveryService.startStallDetection()
+        // HLS has started. Opus preparation must not move this call, and a
+        // missing Opus file leaves the HLS stream playing.
+        scheduleHighQualityUpgrade(song: song, generation: loadGeneration)
         Log.audio.info("HLS streaming for: \(song.title, privacy: .public)")
     }
 
@@ -4729,8 +4809,9 @@ final class AudioEngine {
                     }
                 case .failed:
                     let mediaStatus = item.errorLog()?.events.last?.errorStatusCode
-                    PlaybackDiagnostics.shared.recordMediaFailure(videoID: diagnosticVideoID,
-                        statusCode: mediaStatus, errorCode: (item.error as NSError?)?.code)
+                    self.recordSegmentOrMediaFailure(
+                        videoID: diagnosticVideoID, statusCode: mediaStatus,
+                        errorCode: (item.error as NSError?)?.code)
                     if self.guardedCoordinator != nil {
                         self.reportPlaybackItemFailure()
                         return
@@ -4817,8 +4898,8 @@ final class AudioEngine {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if let event = item.errorLog()?.events.last {
-                    PlaybackDiagnostics.shared.recordMediaFailure(videoID: diagnosticVideoID,
-                        statusCode: event.errorStatusCode)
+                    self.recordSegmentOrMediaFailure(
+                        videoID: diagnosticVideoID, statusCode: event.errorStatusCode)
                     Log.audio.error("Media request failed, status=\(event.errorStatusCode)")
                     let httpCode = abs(event.errorStatusCode)
                     // The loopback proxy refreshes a refused CDN URL in place.
@@ -6007,6 +6088,9 @@ enum AudioTransferIntegrityError: Error, Equatable {
     case resourceChanged
     case invalidIndex
     case durationMismatch
+    /// The refreshed direct URL still refused this byte range. Re-signing the
+    /// same client cannot move past the cutoff; the song has to change source.
+    case rangeCapped
 }
 
 /// Authoritative HTTP body/range checks for full-track playback. On

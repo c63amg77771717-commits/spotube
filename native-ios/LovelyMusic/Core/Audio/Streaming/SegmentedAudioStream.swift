@@ -450,6 +450,12 @@ actor SegmentedCDNFetcher {
                 try await refreshURL(rejecting: http.statusCode == 429 ? nil : request.url)
                 continue
             }
+            if let http = response as? HTTPURLResponse,
+               [403, 410].contains(http.statusCode) {
+                // A freshly signed URL for the same client refused the range
+                // again. Another signature of that client will do the same.
+                throw AudioTransferIntegrityError.rangeCapped
+            }
             _ = try AudioTransferIntegrity.validate(
                 response: response, receivedBytes: Int64(data.count),
                 requestedRange: range, expectedTotal: totalBytes

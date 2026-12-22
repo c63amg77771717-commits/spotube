@@ -63,6 +63,10 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
     // is rebuilt identically per song and per signed-URL refresh, so skip it
     // until the session changes instead of paying a failing round trip each time.
     private var sessionPlayerBadRequestContext: PlayerSessionContext?
+    /// Set after a direct adaptive URL still 403s the same range once it has
+    /// been re-signed. VisionOS then returns its HLS manifest instead of
+    /// another capped byte-range URL, including for later songs.
+    private var directAdaptiveRangeCapped = false
     // One VisionOS mint after that client was rejected. A second rejection of
     // the replacement URL must not start the same retry again.
     private var visionOSLockoutRetryUsed: Set<String> = []
@@ -179,6 +183,18 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         state.expiresAt = now.addingTimeInterval(Self.candidateTTL)
         state.lastAccess = now
         candidateStates[videoId] = state
+    }
+
+    func noteDirectAdaptiveRangeCap() {
+        candidateLock.lock()
+        directAdaptiveRangeCapped = true
+        candidateLock.unlock()
+    }
+
+    private func directRangeIsCapped() -> Bool {
+        candidateLock.lock()
+        defer { candidateLock.unlock() }
+        return directAdaptiveRangeCapped
     }
 
     func reportPlaybackCandidateSuccess(videoId: String, streamURL: String) {
@@ -361,7 +377,12 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                             videoID: videoId,
                             hlsAvailable: descriptor.mimeType == "application/x-mpegURL"
                         ))
-                        if needsPublicWebFallback &&
+                        if descriptor.mimeType == "application/x-mpegURL",
+                           directRangeIsCapped() {
+                            // Direct ranges already failed past the cutoff.
+                            // HLS is the source that can continue the song.
+                            return ResolvedAudioCandidate(descriptor: descriptor, client: .visionOS)
+                        } else if needsPublicWebFallback &&
                             descriptor.mimeType == "application/x-mpegURL" {
                             // This may be a 69-second live DVR window. Keep it only
                             // as a last resort while we try the full public AAC source.
@@ -847,7 +868,8 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
            let fullAudio = try? StreamDescriptorResolver.resolve(
                videoID: videoId, format: format,
                expiresAt: mapped.expiresAt, requestHeaders: [:]
-           ) {
+           ),
+           !directRangeIsCapped() || response.streamingData?.hlsManifestUrl == nil {
             Log.player.info(
                 "[VISIONOS] Full AAC selected, itag=\(fullAudio.itag) totalBytes=\(fullAudio.contentLength ?? 0)"
             )

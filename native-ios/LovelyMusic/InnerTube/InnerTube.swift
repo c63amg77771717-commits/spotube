@@ -17,6 +17,10 @@ actor InnerTubeAPI {
     var visitorData: String = InnerTubeAPI.defaultVisitorData
     private(set) var cookie: String?
     private var authenticationGeneration: UInt64 = 0
+    /// Cookie that already produced an authenticated IOS player HTTP 400.
+    /// The next resolve must not spend another watch-and-retry round trip
+    /// until the saved session cookie changes.
+    private var authenticatedPlayerRejectedCookie: String?
     private var playerSessionGeneration: UInt64 = 0
 
     private var sessionCookies: [HTTPCookie] = []
@@ -90,6 +94,7 @@ actor InnerTubeAPI {
         userDefaults.removeObject(forKey: Self.visitorDataPersistenceKey)
         userDefaults.removeObject(forKey: Self.visitorDataPersistenceAtKey)
         PlaybackDiagnostics.shared.record(.init(phase: .authChanged, hasAuth: cookieString?.isEmpty == false))
+        authenticatedPlayerRejectedCookie = nil
         resetSession()
         for stored in HTTPCookieStorage.shared.cookies ?? []
         where YouTubeAuthManager.isYouTubeDomain(stored.domain)
@@ -1039,9 +1044,20 @@ actor InnerTubeAPI {
 
     /// Fetches player data with the current session; source restrictions remain authoritative.
     func playerWithSession(videoId: String, playlistId: String? = nil) async throws -> Data {
-        try await sendIOSPlayerRequest(
-            videoId: videoId, playlistId: playlistId,
-            watchUserAgent: nil, canRetryBadRequest: true)
+        let context = playerSessionContext()
+        if context.isAuthenticated, authenticatedPlayerRejectedCookie == cookie {
+            throw InnerTubeError.httpError(statusCode: 400)
+        }
+        do {
+            return try await sendIOSPlayerRequest(
+                videoId: videoId, playlistId: playlistId,
+                watchUserAgent: nil, canRetryBadRequest: true)
+        } catch let error as InnerTubeError {
+            if context.isAuthenticated, case .httpError(statusCode: 400) = error {
+                authenticatedPlayerRejectedCookie = cookie
+            }
+            throw error
+        }
     }
 
     /// A desktop Safari `/watch` visitor is rejected by the IOS player with HTTP 400
