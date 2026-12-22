@@ -3672,11 +3672,20 @@ final class AudioEngine {
                         )
                     }
                 )
+                // The proxy worker blocks until this fetch returns. This closure
+                // must stay off the main actor: stopping the player can wait for
+                // that worker, and hopping to the main actor from the worker
+                // deadlocks. Escalation is scheduled and the cap is rethrown.
+                let escalateOnCap: @Sendable () -> Void = { [weak self] in
+                    Task { @MainActor in
+                        await self?.escalateCappedDirectStream(song: song, generation: generation)
+                    }
+                }
                 let proxy = try LoopbackSegmentProxy(totalBytes: totalBytes) { range in
                     do {
                         return try await fetcher.fetch(range)
                     } catch AudioTransferIntegrityError.rangeCapped {
-                        await self.escalateCappedDirectStream(song: song, generation: generation)
+                        escalateOnCap()
                         throw AudioTransferIntegrityError.rangeCapped
                     }
                 }
@@ -3861,14 +3870,20 @@ final class AudioEngine {
                 throw CancellationError()
             }
             if Self.isHLSStreamURL(replacement.url) {
-                await escalateCappedDirectStream(song: song, generation: generation)
+                // The proxy worker is waiting for this refresh. Escalation
+                // stops that proxy, so it has to run after this call returns.
+                Task { @MainActor [weak self] in
+                    await self?.escalateCappedDirectStream(song: song, generation: generation)
+                }
                 throw AudioTransferIntegrityError.resourceChanged
             }
             return try adoptRefreshedStreamURL(
                 replacement, song: song, totalBytes: totalBytes)
         }
         if Self.isHLSStreamURL(refreshed.url) {
-            await escalateCappedDirectStream(song: song, generation: generation)
+            Task { @MainActor [weak self] in
+                await self?.escalateCappedDirectStream(song: song, generation: generation)
+            }
             throw AudioTransferIntegrityError.resourceChanged
         }
         return try adoptRefreshedStreamURL(refreshed, song: song, totalBytes: totalBytes)
