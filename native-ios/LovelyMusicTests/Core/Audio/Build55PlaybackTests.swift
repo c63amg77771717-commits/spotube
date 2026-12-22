@@ -131,7 +131,10 @@ final class Build55PlaybackTests: XCTestCase {
 
 private actor Build55ResolveLog {
     private(set) var count = 0
-    func record() { count += 1 }
+    func record() -> Int {
+        count += 1
+        return count
+    }
 }
 
 private actor Build55CappedRangeAPI: PlayerAPIClient {
