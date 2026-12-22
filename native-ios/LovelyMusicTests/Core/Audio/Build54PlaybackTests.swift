@@ -53,6 +53,22 @@ final class Build54PlaybackTests: XCTestCase {
         XCTAssertEqual(calls.filter { $0 == "session" }.count, 1)
         XCTAssertGreaterThanOrEqual(calls.filter { $0 == "visionOS" }.count, 2)
         XCTAssertTrue(calls.contains("WEB_REMIX"))
+
+        repository.reportPlaybackCandidateFailure(
+            videoId: "3f36OWdUaeU", streamURL: recovered.remoteURL.absoluteString
+        )
+        do {
+            _ = try await repository.resolveStreamDescriptor(
+                videoId: "3f36OWdUaeU", quality: .medium, requestHeaders: [:]
+            )
+            XCTFail("A second VisionOS rejection must not mint the same client again")
+        } catch let error as InnerTubeError {
+            guard case .videoUnavailable = error else {
+                return XCTFail("Expected the later clients' unplayable result, got \(error)")
+            }
+        }
+        let afterSecondRejection = await api.calls
+        XCTAssertEqual(afterSecondRejection.filter { $0 == "visionOS" }.count, 2)
     }
 
     @MainActor

@@ -63,6 +63,9 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
     // is rebuilt identically per song and per signed-URL refresh, so skip it
     // until the session changes instead of paying a failing round trip each time.
     private var sessionPlayerBadRequestContext: PlayerSessionContext?
+    // One VisionOS mint after that client was rejected. A second rejection of
+    // the replacement URL must not start the same retry again.
+    private var visionOSLockoutRetryUsed: Set<String> = []
     private let candidateClock: @Sendable () -> Date
     private static let candidateTTL: TimeInterval = 5 * 60
     private static let maximumCandidateVideos = 64
@@ -189,6 +192,7 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         }
         guard !matching.isEmpty else { return }
         state.rejected.removeAll()
+        visionOSLockoutRetryUsed.remove(videoId)
         state.version = nextCandidateVersion()
         state.observed = matching
         state.expiresAt = now.addingTimeInterval(Self.candidateTTL)
@@ -209,8 +213,10 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                sessionContext.generation < current.generation { return nil }
             candidateSessionContext = sessionContext
             candidateStates.removeAll()
+            visionOSLockoutRetryUsed.removeAll()
         }
         pruneCandidateStates(now: now)
+        visionOSLockoutRetryUsed = visionOSLockoutRetryUsed.intersection(candidateStates.keys)
         if var state = candidateStates[videoId] {
             state.lastAccess = now
             candidateStates[videoId] = state
@@ -219,6 +225,7 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         if candidateStates.count >= Self.maximumCandidateVideos,
            let oldest = candidateStates.min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key {
             candidateStates.removeValue(forKey: oldest)
+            visionOSLockoutRetryUsed.remove(oldest)
         }
         let state = CandidateState(
             version: nextCandidateVersion(),
@@ -391,11 +398,12 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 ) {
                     return ResolvedAudioCandidate(descriptor: result, client: .webRemix)
                 }
-                // A CDN refusal can blacklist VisionOS even though a fresh
-                // VisionOS URL still plays the whole song. WEB_REMIX often
-                // answers UNPLAYABLE for the same video, so retry VisionOS
-                // once before declaring the track unavailable.
-                if let recovered = try await retryVisionOSAfterLockout(
+                // A signed-in install with no private player keys uses this
+                // same public WEB_REMIX request. If VisionOS was rejected and
+                // WEB_REMIX cannot play the video, mint one fresh VisionOS URL.
+                // Guests do not take this retry: their next candidate is the
+                // IOS session, and a rejected guest source stays rejected.
+                if !isAnonymous, let recovered = try await retryVisionOSAfterLockout(
                     videoId: videoId, quality: quality, rejected: rejected,
                     needsPublicWebFallback: true, pendingHLS: &pendingHLS,
                     playabilityReason: &lastPlayabilityReason
@@ -760,9 +768,16 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         return String((0..<16).compactMap { _ in chars.randomElement() }.prefix(16))
     }
 
-    /// VisionOS was skipped because its previous media URL failed. Mint a new
-    /// one when every later client also failed, unless VisionOS itself already
-    /// declared the video unplayable during this resolve.
+    private func claimVisionOSLockoutRetry(videoId: String) -> Bool {
+        candidateLock.lock()
+        defer { candidateLock.unlock() }
+        return visionOSLockoutRetryUsed.insert(videoId).inserted
+    }
+
+    /// Signed-in fallback only. VisionOS was skipped because its previous media
+    /// URL failed. Mint one fresh URL when every later client also failed.
+    /// Anonymous resolves never call this: their order stays VisionOS,
+    /// WEB_REMIX, then the guest session.
     private func retryVisionOSAfterLockout(
         videoId: String,
         quality: AudioQuality,
@@ -771,7 +786,9 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         pendingHLS: inout StreamDescriptor?,
         playabilityReason: inout String?
     ) async throws -> ResolvedAudioCandidate? {
-        guard rejected.contains(.visionOS) else { return nil }
+        guard rejected.contains(.visionOS), claimVisionOSLockoutRetry(videoId: videoId) else {
+            return nil
+        }
         do {
             guard let descriptor = try await extractHLSDescriptor(
                 videoId: videoId, quality: quality
