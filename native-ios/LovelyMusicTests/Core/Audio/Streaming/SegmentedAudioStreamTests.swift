@@ -120,7 +120,7 @@ final class SegmentedAudioStreamTests: XCTestCase {
         XCTAssertEqual((missing as? HTTPURLResponse)?.statusCode, 404)
     }
 
-    func testFetcherRejectsRefusedURLAndOnlyRefreshesProactivelyAfterFiveRanges() async throws {
+    func testFetcherRejectsRefusedURLAndRefreshesAheadOfTheFifthRange() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [SegmentedCDNStub.self]
         let session = URLSession(configuration: configuration)
@@ -141,14 +141,58 @@ final class SegmentedAudioStreamTests: XCTestCase {
         let afterRefusal = await rejections.entries
         XCTAssertEqual(afterRefusal, [refused], "403 rejects the refused URL's source")
 
-        for start in stride(from: 8, to: 40, by: 8) {
+        for start in stride(from: 8, to: 24, by: 8) {
             _ = try await fetcher.fetch(Int64(start)..<Int64(start + 8))
         }
-        let beforeProactive = await rejections.entries
-        XCTAssertEqual(beforeProactive.count, 1, "five ranges on the working URL need no refresh")
-        _ = try await fetcher.fetch(40..<48)
-        let afterProactive = await rejections.entries
-        XCTAssertEqual(afterProactive, [refused, nil], "proactive refresh rejects nothing")
+        var ahead: [URL?] = []
+        for _ in 0..<50 {
+            ahead = await rejections.entries
+            if ahead.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(ahead, [refused, nil], "refresh starts ahead of the fifth range and rejects nothing")
+
+        for start in stride(from: 24, to: 48, by: 8) {
+            let data = try await fetcher.fetch(Int64(start)..<Int64(start + 8))
+            XCTAssertEqual(data, SegmentedCDNStub.resource.subdata(in: start..<(start + 8)))
+        }
+        let afterFifth = await rejections.entries
+        XCTAssertEqual(afterFifth, [refused, nil], "later ranges keep using the refreshed URL")
+    }
+
+    func testSlowRefreshDoesNotBlockTheNextRange() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SegmentedCDNStub.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let working = URL(string: "https://cdn.segmented.test/working")!
+        let gate = RefreshGate()
+        let fetcher = SegmentedCDNFetcher(
+            request: URLRequest(url: working), totalBytes: 80, session: session,
+            refresh: { _ in
+                await gate.markStarted()
+                await gate.waitUntilReleased()
+                return working
+            }
+        )
+
+        for start in stride(from: 0, to: 24, by: 8) {
+            _ = try await fetcher.fetch(Int64(start)..<Int64(start + 8))
+        }
+        for _ in 0..<50 where !(await gate.started) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let refreshStarted = await gate.started
+        XCTAssertTrue(refreshStarted, "the third range should start the background refresh")
+
+        let started = Date()
+        let next = try await fetcher.fetch(24..<32)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertEqual(next, SegmentedCDNStub.resource.subdata(in: 24..<32))
+        XCTAssertLessThan(elapsed, 0.5, "a pending refresh must not block the next range")
+        let released = await gate.released
+        XCTAssertFalse(released)
+        await gate.release()
     }
 
     func testProxyReportsFetchFailureAsBadGateway() async throws {
@@ -173,6 +217,26 @@ final class SegmentedAudioStreamTests: XCTestCase {
 private actor RejectionLog {
     private(set) var entries: [URL?] = []
     func append(_ url: URL?) { entries.append(url) }
+}
+
+private actor RefreshGate {
+    private(set) var started = false
+    private(set) var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func markStarted() { started = true }
+
+    func waitUntilReleased() async {
+        if released { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
 }
 
 /// CDN double: path "/refused" answers 403; anything else serves byte ranges

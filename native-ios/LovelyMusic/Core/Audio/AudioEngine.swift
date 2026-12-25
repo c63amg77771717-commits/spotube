@@ -106,7 +106,10 @@ final class AudioEngine {
     private(set) var isBuffering: Bool = false {
         didSet {
             if isBuffering { PersonalMusicTaste.shared.suspend() }
-            if oldValue != isBuffering { recordPlaybackDiagnostic(.engineBuffering) }
+            if oldValue != isBuffering {
+                recordPlaybackDiagnostic(.engineBuffering)
+                noteBufferingChange()
+            }
         }
     }
     private(set) var lastError: String? {
@@ -304,6 +307,15 @@ final class AudioEngine {
     private var userInitiatedPause: Bool = false
     /// Screen lock. UI sampling slows down and video buffers are released.
     @ObservationIgnored private var interfaceSuspended = false
+    /// False until the current item has produced audio. Fast start keeps
+    /// stall-waiting off until then; afterwards a short underrun can recover.
+    @ObservationIgnored private var hasStartedPlaybackAudio = false
+    @ObservationIgnored private var gapStartedAt: Date?
+    @ObservationIgnored private var standbyPlayer: AVPlayer?
+    @ObservationIgnored private var retainedOpusUpgrade: PreparedAudioUpgrade?
+    func installedItemIdentity() -> ObjectIdentifier? {
+        player?.currentItem.map { ObjectIdentifier($0) }
+    }
     /// Avoid `setActive` and Now Playing churn on every stall retry.
     @ObservationIgnored private var playbackSessionEngaged = false
     @ObservationIgnored private var nowPlayingEngaged = false
@@ -1092,7 +1104,7 @@ final class AudioEngine {
             interfaceSuspended = false
             PlaybackInterfaceGate.shared.setSuspended(false)
             RuntimeDiagnosticLog.shared.noteLifecycle("foreground")
-            player?.automaticallyWaitsToMinimizeStalling = false
+            player?.automaticallyWaitsToMinimizeStalling = hasStartedPlaybackAudio
             setupTimeObserver()
             videoManager.resumeAfterBackground(song: isVideoMode ? currentTrack : nil)
             if let seconds = player?.currentTime().seconds, seconds.isFinite, seconds >= 0 {
@@ -1908,7 +1920,16 @@ final class AudioEngine {
         // The item is already installed. Waiting for a zero-tolerance seek, or for
         // AVPlayer to fill a stall buffer, is the 2–3s gap on the lock screen and
         // on headphone play. Stall recovery covers an item that then stays at zero.
-        player?.automaticallyWaitsToMinimizeStalling = false
+        // A short underrun should recover by itself once audio has started.
+        // The background setting stays in place: resume must not force this off
+        // while the interface is suspended.
+        if interfaceSuspended {
+            player?.automaticallyWaitsToMinimizeStalling = true
+        } else if hasStartedPlaybackAudio {
+            player?.automaticallyWaitsToMinimizeStalling = true
+        } else {
+            player?.automaticallyWaitsToMinimizeStalling = false
+        }
         player?.rate = playbackSpeed
         nowPlayingManager.updatePlaybackState(
             isPlaying: isPlaying, currentTime: currentTime,
@@ -2207,7 +2228,9 @@ final class AudioEngine {
             audioMixingEnabled: AVAudioSession.sharedInstance().categoryOptions.contains(.mixWithOthers),
             playbackRate: Double(player?.rate ?? 0), manualPause: userInitiatedPause,
             routeOutputCount: AVAudioSession.sharedInstance().currentRoute.outputs.count,
-            interruptionShouldResume: interruptionShouldResume))
+            interruptionShouldResume: interruptionShouldResume,
+            codec: activeAudioCodec, sourceType: currentSourceType(),
+            bufferedSeconds: bufferedSecondsAhead()))
     }
 
     private func noteTrackSelection(_ song: Song) {
@@ -2215,6 +2238,7 @@ final class AudioEngine {
         stallBudgetVideoID = song.id
         stallBudget.reset()
         retainedAAC = nil
+        retainedOpusUpgrade = nil
         suppressOpusUpgrade = false
         quietPauseKicks = 0
         unexpectedPause.reset()
@@ -2274,7 +2298,7 @@ final class AudioEngine {
     /// Opus drops back to the AAC that already started. Later failures wait
     /// 1s, 2s, then 4s, and then the queue advances. A second resolve for the
     /// same video does not start while one is in flight.
-    private func beginStallRecovery(reason: String, forceSkip: Bool = false) {
+    func beginStallRecovery(reason: String, forceSkip: Bool = false) {
         guard let song = currentTrack, isPlaying, !userInitiatedPause, !isInterrupted else { return }
         if forceSkip {
             skipUnplayableTrack(reason: reason)
@@ -2308,10 +2332,19 @@ final class AudioEngine {
                 }
                 let seconds = self.player?.currentTime().seconds ?? 0
                 let advanced = seconds.isFinite && seconds > 0.75
-                if self.player?.timeControlStatus == .playing, advanced {
-                    self.stallBudget.noteBackoffCancelled(timeAdvanced: true)
+                // Reload only when the installed item failed or the proxy is dead.
+                // A short underrun that recovered during the backoff keeps this item.
+                if !self.installedPlaybackNeedsRebuild() {
+                    if self.player?.timeControlStatus == .playing, advanced {
+                        self.stallBudget.noteBackoffCancelled(timeAdvanced: true)
+                        self.notePlaybackBecameHealthy()
+                    } else if self.isPlaying, !self.userInitiatedPause {
+                        self.stallBudget.noteResolveFinished()
+                        self.resumePlayback(refreshSession: false)
+                    } else {
+                        self.stallBudget.noteResolveFinished()
+                    }
                     self.stallRecoveryTask = nil
-                    self.notePlaybackBecameHealthy()
                     self.endBackgroundLease()
                     return
                 }
@@ -2324,6 +2357,7 @@ final class AudioEngine {
     }
 
     private func fallBackToRetainedAAC(song: Song) {
+        recordItemReplacement(.aacFallback)
         guard let retained = retainedAAC else {
             beginStallRecovery(reason: "aac-missing")
             return
@@ -2429,6 +2463,9 @@ final class AudioEngine {
             stallRecoveryTask = nil
         }
         loadGeneration &+= 1
+        hasStartedPlaybackAudio = false
+        gapStartedAt = nil
+        recordItemReplacement(isRecoveryReload ? .stallReload : .trackChange)
         let generation = loadGeneration
         streamRecoveryTask?.cancel()
         streamRecoveryTask = nil
@@ -3672,6 +3709,17 @@ final class AudioEngine {
                         )
                     }
                 )
+                var fragmentStart = Int64(index.firstSegmentOffset)
+                var fragments: [Range<Int64>] = []
+                if index.boxStart > 0 {
+                    fragments.append(0..<Int64(index.boxStart))
+                }
+                for reference in index.references {
+                    let end = fragmentStart + Int64(reference.size)
+                    fragments.append(fragmentStart..<end)
+                    fragmentStart = end
+                }
+                await fetcher.setFragmentRanges(fragments)
                 // The proxy worker blocks until this fetch returns. This closure
                 // must stay off the main actor: stopping the player can wait for
                 // that worker, and hopping to the main actor from the worker
@@ -3760,6 +3808,7 @@ final class AudioEngine {
                 prepared = nil
             }
             guard let prepared, !Task.isCancelled else { return }
+            self.retainedOpusUpgrade = prepared
             await self.adoptUpgrade(prepared, song: song, generation: generation)
         }
     }
@@ -3778,43 +3827,70 @@ final class AudioEngine {
         let position = activePlayer.currentTime().seconds
         let handoffTime = position.isFinite ? max(0, position) : currentTime
         let wasPlaying = isPlaying && !userInitiatedPause
+        let playerItem = AVPlayerItem(asset: asset)
+        playerItem.preferredForwardBufferDuration = 0
+        if let audioMix = eqProcessor.createAudioMix(for: playerItem.asset) {
+            playerItem.audioMix = audioMix
+        }
+        // Seek the local Opus item before AAC stops. The old item stays
+        // installed until the replacement is ready at the same position.
+        let incoming = AVPlayer(playerItem: playerItem)
+        incoming.automaticallyWaitsToMinimizeStalling = true
+        standbyPlayer = incoming
+        let deadline = Date().addingTimeInterval(4)
+        while playerItem.status == .unknown, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard playerItem.status == .readyToPlay, !Task.isCancelled,
+              loadGeneration == generation, currentTrack?.id == song.id,
+              player?.currentItem != nil else {
+            incoming.replaceCurrentItem(with: nil)
+            standbyPlayer = nil
+            Log.audio.warning("High-quality upgrade is not playable; staying on AAC")
+            return
+        }
+        let live = player?.currentTime().seconds ?? handoffTime
+        let resumeAt = pendingSeekTime ?? (live.isFinite ? max(0, live) : handoffTime)
+        if resumeAt > 0.35 {
+            await incoming.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600),
+                                toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        guard !Task.isCancelled, loadGeneration == generation, currentTrack?.id == song.id,
+              player?.currentItem != nil else {
+            incoming.replaceCurrentItem(with: nil)
+            standbyPlayer = nil
+            return
+        }
         if let observer = endOfTrackObserver {
             NotificationCenter.default.removeObserver(observer)
             endOfTrackObserver = nil
         }
         itemObservations.forEach { $0.invalidate() }
         itemObservations.removeAll()
-        let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 0
-        activePlayer.replaceCurrentItem(with: playerItem)
-        if let audioMix = eqProcessor.createAudioMix(for: playerItem.asset) {
-            playerItem.audioMix = audioMix
+        let outgoing = player
+        if let observer = timeObserver {
+            outgoing?.removeTimeObserver(observer)
+            timeObserver = nil
         }
+        player = incoming
+        standbyPlayer = nil
+        outgoing?.pause()
+        outgoing?.replaceCurrentItem(with: nil)
+        nowPlayingManager.attachPlayer(incoming)
         setupPlayerItemObserver(playerItem)
         setupTimeControlObserver()
+        setupTimeObserver()
         lyricTimelineOffset = upgrade.timelineOffset.isFinite ? upgrade.timelineOffset : 0
         activeAudioCodec = upgrade.codec
         localFileURL = upgrade.fileURL
+        retainedOpusUpgrade = upgrade
         segmentedProxy?.stop()
         segmentedProxy = nil
-        let resumeAt = pendingSeekTime ?? handoffTime
         pendingSeekTime = nil
-        if resumeAt > 0.35 {
-            let cmTime = CMTime(seconds: resumeAt, preferredTimescale: 600)
-            activePlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                Task { @MainActor [weak self] in
-                    guard let self, self.loadGeneration == generation, self.player?.currentItem === playerItem else { return }
-                    let landed = self.player?.currentTime().seconds
-                    self.currentTime = (finished ? resumeAt : nil) ?? (landed?.isFinite == true ? landed! : resumeAt)
-                    self.isBuffering = false
-                    if wasPlaying { self.resumePlayback(refreshSession: false) }
-                }
-            }
-        } else {
-            isBuffering = false
-            currentTime = resumeAt
-            if wasPlaying { resumePlayback(refreshSession: false) }
-        }
+        currentTime = resumeAt
+        isBuffering = false
+        if wasPlaying { resumePlayback(refreshSession: false) }
+        recordItemReplacement(.opusHandover)
         nowPlayingManager.updateNowPlayingInfo(song: song, duration: duration)
         Log.audio.info("High-quality upgrade adopted codec=\(upgrade.codec, privacy: .public) at \(resumeAt)s")
     }
@@ -3869,29 +3945,32 @@ final class AudioEngine {
             guard loadGeneration == generation, currentTrack?.id == song.id else {
                 throw CancellationError()
             }
-            if Self.isHLSStreamURL(replacement.url) {
+            if Self.isHLSStreamURL(replacement.url)
+                || (replacement.contentLength != nil && replacement.contentLength != totalBytes) {
                 // The proxy worker is waiting for this refresh. Escalation
-                // stops that proxy, so it has to run after this call returns.
+                // keeps the current item playing, and it has to start after
+                // this call returns. The current URL keeps serving until then.
                 Task { @MainActor [weak self] in
                     await self?.escalateCappedDirectStream(song: song, generation: generation)
                 }
-                throw AudioTransferIntegrityError.resourceChanged
+                return try currentDirectStreamURL()
             }
             return try adoptRefreshedStreamURL(
                 replacement, song: song, totalBytes: totalBytes)
         }
-        if Self.isHLSStreamURL(refreshed.url) {
+        if Self.isHLSStreamURL(refreshed.url) || (refreshed.contentLength != nil && refreshed.contentLength != totalBytes) {
             Task { @MainActor [weak self] in
                 await self?.escalateCappedDirectStream(song: song, generation: generation)
             }
-            throw AudioTransferIntegrityError.resourceChanged
+            return try currentDirectStreamURL()
         }
         return try adoptRefreshedStreamURL(refreshed, song: song, totalBytes: totalBytes)
     }
 
     /// A direct adaptive URL that still refuses the current range after it was
     /// re-signed cannot finish the song. Switch to VisionOS HLS and continue
-    /// from the position already reached.
+    /// from the position already reached. The current item keeps playing its
+    /// buffered audio while the replacement is resolved, buffered, and seeked.
     func escalateCappedDirectStream(song: Song, generation: UInt64) async {
         guard loadGeneration == generation, currentTrack?.id == song.id, isPlaying,
               !userInitiatedPause else { return }
@@ -3910,9 +3989,14 @@ final class AudioEngine {
             var fresh = song
             fresh.streamURL = result.url
             fresh.streamContentLength = result.contentLength
-            loadAndPlay(
-                song: fresh, seekTo: resumeAt,
-                isRecoveryReload: true, bypassLocalAudioCache: true)
+            currentTrack = fresh
+            pendingSeekTime = resumeAt
+            let replacement = result.url
+            Task { @MainActor [weak self] in
+                await self?.switchToReplacementKeepingPlayback(
+                    urlString: replacement, song: fresh, seekTo: resumeAt,
+                    generation: generation, reason: .hlsEscalation)
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -3922,6 +4006,171 @@ final class AudioEngine {
                 isPlaying = true
             }
         }
+    }
+
+    /// Prepares the replacement on a second player, seeks it, and only then
+    /// replaces the item that is still playing.
+    private func switchToReplacementKeepingPlayback(
+        urlString: String, song: Song, seekTo: TimeInterval,
+        generation: UInt64, reason: PlaybackDiagnostics.ItemReplacementReason
+    ) async {
+        guard let url = URL(string: urlString) else { return }
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = hasStartedPlaybackAudio ? 12 : 2
+        let incoming = AVPlayer(playerItem: item)
+        incoming.automaticallyWaitsToMinimizeStalling = true
+        standbyPlayer = incoming
+        let deadline = Date().addingTimeInterval(8)
+        while item.status == .unknown, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        guard loadGeneration == generation, currentTrack?.id == song.id else {
+            incoming.replaceCurrentItem(with: nil)
+            standbyPlayer = nil
+            return
+        }
+        guard item.status == .readyToPlay else {
+            incoming.replaceCurrentItem(with: nil)
+            standbyPlayer = nil
+            var fresh = song
+            fresh.streamURL = urlString
+            loadAndPlay(song: fresh, seekTo: seekTo, isRecoveryReload: true, bypassLocalAudioCache: true)
+            return
+        }
+        let bufferDeadline = Date().addingTimeInterval(4)
+        while !item.isPlaybackLikelyToKeepUp, Date() < bufferDeadline {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        guard loadGeneration == generation, currentTrack?.id == song.id, player?.currentItem != nil else {
+            incoming.replaceCurrentItem(with: nil)
+            standbyPlayer = nil
+            return
+        }
+        let live = player?.currentTime().seconds ?? seekTo
+        let target = live.isFinite ? max(seekTo, live) : seekTo
+        await incoming.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                            toleranceBefore: .zero, toleranceAfter: .zero)
+        guard loadGeneration == generation, player?.currentItem != nil else {
+            incoming.replaceCurrentItem(with: nil)
+            standbyPlayer = nil
+            return
+        }
+        let outgoing = player
+        if let observer = timeObserver {
+            outgoing?.removeTimeObserver(observer)
+            timeObserver = nil
+        }
+        player = incoming
+        standbyPlayer = nil
+        outgoing?.pause()
+        outgoing?.replaceCurrentItem(with: nil)
+        nowPlayingManager.attachPlayer(incoming)
+        segmentedProxy?.stop()
+        segmentedProxy = nil
+        pendingSeekTime = nil
+        currentTime = target
+        setupPlayerItemObserver(item)
+        setupTimeControlObserver()
+        setupTimeObserver()
+        if isPlaying, !userInitiatedPause { resumePlayback(refreshSession: false) }
+        recordItemReplacement(reason)
+        if reason == .hlsEscalation {
+            if let retained = retainedOpusUpgrade {
+                await adoptUpgrade(retained, song: song, generation: loadGeneration)
+            } else if upgradeTask == nil {
+                scheduleHighQualityUpgrade(song: song, generation: loadGeneration)
+            }
+        }
+    }
+
+    private func markPlaybackAudioStarted() {
+        hasStartedPlaybackAudio = true
+        if !interfaceSuspended {
+            player?.automaticallyWaitsToMinimizeStalling = true
+        }
+        if segmentedProxy != nil || Self.isHLSStreamURL(currentTrack?.streamURL ?? "") {
+            player?.currentItem?.preferredForwardBufferDuration = 12
+        }
+        finishGapIfNeeded()
+    }
+
+    private func noteBufferingChange() {
+        let buffered = bufferedSecondsAhead()
+        PlaybackDiagnostics.shared.recordContinuity(.init(
+            phase: .engineBuffering, videoID: currentTrack?.id,
+            positionSeconds: currentTime, isPlaying: isPlaying, isBuffering: isBuffering,
+            codec: activeAudioCodec, sourceType: currentSourceType(),
+            bufferedSeconds: buffered))
+        if isBuffering, isPlaying, !userInitiatedPause, gapStartedAt == nil {
+            gapStartedAt = Date()
+        } else if !isBuffering {
+            finishGapIfNeeded()
+        }
+    }
+
+    private func finishGapIfNeeded() {
+        guard let gapStartedAt else { return }
+        let silence = Date().timeIntervalSince(gapStartedAt)
+        self.gapStartedAt = nil
+        guard silence >= 0.05 else { return }
+        PlaybackDiagnostics.shared.recordContinuity(.init(
+            phase: .playbackGap, videoID: currentTrack?.id,
+            positionSeconds: currentTime, isPlaying: isPlaying,
+            codec: activeAudioCodec, sourceType: currentSourceType(),
+            bufferedSeconds: bufferedSecondsAhead(), silenceSeconds: silence))
+    }
+
+    private func bufferedSecondsAhead() -> TimeInterval? {
+        guard let item = player?.currentItem else { return nil }
+        let now = item.currentTime().seconds
+        guard now.isFinite else { return nil }
+        let end = item.loadedTimeRanges.compactMap { value -> TimeInterval? in
+            let range = value.timeRangeValue
+            let start = range.start.seconds
+            let duration = range.duration.seconds
+            guard start.isFinite, duration.isFinite else { return nil }
+            return start + duration
+        }.max()
+        guard let end else { return 0 }
+        return max(0, end - now)
+    }
+
+    private func currentSourceType() -> PlaybackDiagnostics.SourceType {
+        if activeAudioCodec == "opus" { return .localOpus }
+        if let url = currentTrack?.streamURL, Self.isHLSStreamURL(url) { return .visionOSHLS }
+        if segmentedProxy != nil { return .loopback }
+        if localFileURL != nil { return .localFile }
+        return .direct
+    }
+
+    private func recordItemReplacement(_ reason: PlaybackDiagnostics.ItemReplacementReason) {
+        PlaybackDiagnostics.shared.recordContinuity(.init(
+            phase: .itemReplaced, videoID: currentTrack?.id,
+            positionSeconds: currentTime, codec: activeAudioCodec,
+            sourceType: currentSourceType(), itemReplacementReason: reason))
+    }
+
+    private static func routeChangeReasonName(_ reason: AVAudioSession.RouteChangeReason) -> String {
+        switch reason {
+        case .unknown: return "unknown"
+        case .newDeviceAvailable: return "newDeviceAvailable"
+        case .oldDeviceUnavailable: return "oldDeviceUnavailable"
+        case .categoryChange: return "categoryChange"
+        case .override: return "override"
+        case .wakeFromSleep: return "wakeFromSleep"
+        case .noSuitableRouteForCategory: return "noSuitableRouteForCategory"
+        case .routeConfigurationChange: return "routeConfigurationChange"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func currentDirectStreamURL() throws -> URL {
+        guard let raw = currentTrack?.streamURL, let url = URL(string: raw),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              !Self.isHLSStreamURL(raw) else {
+            throw AudioTransferIntegrityError.resourceChanged
+        }
+        return url
     }
 
     private static func isHLSStreamURL(_ url: String) -> Bool {
@@ -3985,6 +4234,8 @@ final class AudioEngine {
         self.resumePlayback(refreshSession: !self.playbackSessionEngaged)
         self.applyAudioProcessing()
         self.recoveryService.startStallDetection()
+        // Local AAC has started. Opus preparation must not move this call.
+        scheduleHighQualityUpgrade(song: song, generation: loadGeneration)
     }
 
     /// Downloads YouTube fMP4 audio, remuxes to standard MP4 for seekable playback.
@@ -5066,6 +5317,7 @@ final class AudioEngine {
         ) else { return }
 
         isBuffering = false
+        markPlaybackAudioStarted()
         let progressed = observedPlayer.currentTime().seconds
         if progressed.isFinite, progressed > 0.75 {
             notePlaybackBecameHealthy()
@@ -5166,6 +5418,9 @@ final class AudioEngine {
         downloadTask = nil
         upgradeTask?.cancel()
         upgradeTask = nil
+        standbyPlayer?.pause()
+        standbyPlayer?.replaceCurrentItem(with: nil)
+        standbyPlayer = nil
         lyricTimelineOffset = 0
         activeAudioCodec = "aac"
         segmentedProxy?.stop()
@@ -5988,6 +6243,10 @@ final class AudioEngine {
         else { return }
 
         recordPlaybackDiagnostic(.audioRouteChanged)
+        PlaybackDiagnostics.shared.recordContinuity(.init(
+            phase: .audioRouteChanged, videoID: currentTrack?.id,
+            routeOutputCount: AVAudioSession.sharedInstance().currentRoute.outputs.count,
+            routeChangeReason: Self.routeChangeReasonName(reason)))
         if reason == .oldDeviceUnavailable {
             invalidateCrossfadePreparation(clearReservation: false)
             if isPlaying {

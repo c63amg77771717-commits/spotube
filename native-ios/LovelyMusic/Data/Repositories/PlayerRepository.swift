@@ -336,7 +336,11 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
 
             // Start with this user's own iOS session. Preserve the exact HTTP
             // failure; a missing optional alternate-client key is not the cause.
-            if !isAnonymous && !rejected.contains(.session)
+            if !isAnonymous && directRangeIsCapped() {
+                // A capped direct range already failed for this process.
+                // Later songs stay on VisionOS HLS instead of another direct URL,
+                // including a signed-in session URL.
+            } else if !isAnonymous && !rejected.contains(.session)
                 && sessionPlayerHadBadRequest(sessionContext) {
                 lastSessionFailure = .httpError(statusCode: 400)
             } else if !isAnonymous && !rejected.contains(.session) {
@@ -407,6 +411,10 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 }
             }
 
+            if directRangeIsCapped(), let pendingHLS {
+                return ResolvedAudioCandidate(descriptor: pendingHLS, client: .visionOS)
+            }
+
             if needsPublicWebFallback {
                 // Use the same runtime public WEB_REMIX configuration as
                 // anonymous search. No Google Drive OAuth credentials or
@@ -464,6 +472,10 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 if let lastDescriptorError { throw lastDescriptorError }
                 if let lastSessionFailure { throw lastSessionFailure }
                 throw InnerTubeError.noStreamAvailable
+            }
+
+            if directRangeIsCapped(), let pendingHLS {
+                return ResolvedAudioCandidate(descriptor: pendingHLS, client: .visionOS)
             }
 
             // Reset session before trying fallback clients
