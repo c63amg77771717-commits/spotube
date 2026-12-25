@@ -418,18 +418,32 @@ private final class BlockingResult<Value>: @unchecked Sendable {
 
 /// Fetches validated byte ranges of one CDN resource. The CDN allows only a
 /// few ranges per signed URL (~5) before 403, so the URL is refreshed
-/// proactively and on 403/410/429.
+/// ahead of that limit and on 403/410/429.
 actor SegmentedCDNFetcher {
     /// Returns a fresh signed URL. `rejecting` is the URL the CDN refused with
     /// 403/410: an IOS-client URL is cut off ~70 s into the media however often
     /// it is re-signed, so the resolver must move to another source.
     typealias Refresh = @Sendable (_ rejecting: URL?) async throws -> URL
 
+    /// Start the background refresh after this many successful ranges, before
+    /// the fifth range is required. The current URL keeps serving until the
+    /// new URL is ready.
+    static let refreshAheadAfterRanges = 3
+    static let rangesPerSignedURL = 5
+
     private var request: URLRequest
     private var rangesOnCurrentURL = 0
+    private var rangeIndex = 0
     private let totalBytes: Int64
     private let session: URLSession
     private let refresh: Refresh
+    private var refreshInFlight = false
+    private var pendingRefreshURL: URL?
+    private var refreshStartedAt: Date?
+    private var refreshRangeIndex = 0
+    private var cache: [String: Data] = [:]
+    private var fragmentRanges: [Range<Int64>] = []
+    private var prefetching: Set<String> = []
 
     init(request: URLRequest, totalBytes: Int64, session: URLSession, refresh: @escaping Refresh) {
         self.request = request
@@ -438,10 +452,28 @@ actor SegmentedCDNFetcher {
         self.refresh = refresh
     }
 
+    /// Fragment byte ranges from the sidx, used to fetch the next fragment
+    /// while the current one is playing.
+    func setFragmentRanges(_ ranges: [Range<Int64>]) {
+        fragmentRanges = ranges
+    }
+
     func fetch(_ range: Range<Int64>) async throws -> Data {
-        if rangesOnCurrentURL >= 5 {
-            try await refreshURL(rejecting: nil)
+        let key = Self.cacheKey(range)
+        if let cached = cache[key] {
+            schedulePrefetch(after: range)
+            return cached
         }
+        adoptFinishedRefreshIfReady()
+        let data = try await download(range)
+        cache[key] = data
+        trimCache()
+        startRefreshAheadIfNeeded()
+        schedulePrefetch(after: range)
+        return data
+    }
+
+    private func download(_ range: Range<Int64>) async throws -> Data {
         for attempt in 0..<2 {
             let ranged = try YouTubeCDNRangeRequest.applying(range, to: request)
             let (data, response) = try await session.data(for: ranged)
@@ -450,18 +482,136 @@ actor SegmentedCDNFetcher {
                 try await refreshURL(rejecting: http.statusCode == 429 ? nil : request.url)
                 continue
             }
+            if let http = response as? HTTPURLResponse,
+               [403, 410].contains(http.statusCode) {
+                // A freshly signed URL for the same client refused the range
+                // again. Another signature of that client will do the same.
+                throw AudioTransferIntegrityError.rangeCapped
+            }
             _ = try AudioTransferIntegrity.validate(
                 response: response, receivedBytes: Int64(data.count),
                 requestedRange: range, expectedTotal: totalBytes
             )
             rangesOnCurrentURL += 1
+            rangeIndex += 1
             return data
         }
         throw AudioTransferIntegrityError.incompleteResource
     }
 
-    private func refreshURL(rejecting: URL?) async throws {
-        request.url = try await refresh(rejecting)
+    private func startRefreshAheadIfNeeded() {
+        guard !refreshInFlight, pendingRefreshURL == nil,
+              rangesOnCurrentURL >= Self.refreshAheadAfterRanges else { return }
+        refreshInFlight = true
+        refreshStartedAt = Date()
+        refreshRangeIndex = rangeIndex
+        let refresh = self.refresh
+        PlaybackDiagnostics.shared.recordContinuity(.init(
+            phase: .urlRefreshStarted, rangeIndex: refreshRangeIndex
+        ))
+        Task {
+            let result: Result<URL, Error>
+            do {
+                result = .success(try await refresh(nil))
+            } catch {
+                result = .failure(error)
+            }
+            await self.storeBackgroundRefresh(result)
+        }
+    }
+
+    private func storeBackgroundRefresh(_ result: Result<URL, Error>) {
+        refreshInFlight = false
+        let started = refreshStartedAt ?? Date()
+        refreshStartedAt = nil
+        switch result {
+        case .success(let url):
+            pendingRefreshURL = url
+            PlaybackDiagnostics.shared.recordContinuity(.init(
+                phase: .urlRefreshEnded,
+                rangeIndex: refreshRangeIndex,
+                refreshDurationSeconds: Date().timeIntervalSince(started)
+            ))
+            adoptFinishedRefreshIfReady()
+        case .failure:
+            // The next range keeps using the current URL. A refusal still
+            // performs the blocking refresh that playback already requires.
+            PlaybackDiagnostics.shared.recordContinuity(.init(
+                phase: .urlRefreshEnded,
+                rangeIndex: refreshRangeIndex,
+                refreshDurationSeconds: Date().timeIntervalSince(started)
+            ))
+        }
+    }
+
+    /// Swap in a finished refresh without waiting. A refresh that is still
+    /// running must not block the range that is about to be downloaded.
+    /// The current URL keeps serving after five ranges until the new URL is ready.
+    private func adoptFinishedRefreshIfReady() {
+        guard rangesOnCurrentURL >= Self.rangesPerSignedURL, let url = pendingRefreshURL else { return }
+        request.url = url
+        pendingRefreshURL = nil
         rangesOnCurrentURL = 0
+    }
+
+    private func refreshURL(rejecting: URL?) async throws {
+        if rejecting == nil, let pendingRefreshURL {
+            request.url = pendingRefreshURL
+            self.pendingRefreshURL = nil
+            rangesOnCurrentURL = 0
+            return
+        }
+        let started = Date()
+        let index = rangeIndex
+        PlaybackDiagnostics.shared.recordContinuity(.init(
+            phase: .urlRefreshStarted, rangeIndex: index
+        ))
+        let url: URL
+        do {
+            url = try await refresh(rejecting)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // One failed mint must not stall the song. The resolver can still
+            // return a fresh VisionOS URL on the immediate retry.
+            url = try await refresh(rejecting)
+        }
+        pendingRefreshURL = nil
+        request.url = url
+        rangesOnCurrentURL = 0
+        PlaybackDiagnostics.shared.recordContinuity(.init(
+            phase: .urlRefreshEnded,
+            rangeIndex: index,
+            refreshDurationSeconds: Date().timeIntervalSince(started)
+        ))
+    }
+
+    private func schedulePrefetch(after range: Range<Int64>) {
+        guard let next = fragmentRanges.first(where: { $0.lowerBound >= range.upperBound }) else { return }
+        let key = Self.cacheKey(next)
+        guard cache[key] == nil, !prefetching.contains(key) else { return }
+        prefetching.insert(key)
+        Task { await self.prefetch(next) }
+    }
+
+    private func prefetch(_ range: Range<Int64>) async {
+        let key = Self.cacheKey(range)
+        defer { prefetching.remove(key) }
+        guard cache[key] == nil else { return }
+        adoptFinishedRefreshIfReady()
+        if let data = try? await download(range) {
+            cache[key] = data
+            trimCache()
+            startRefreshAheadIfNeeded()
+        }
+    }
+
+    private func trimCache() {
+        guard cache.count > 8, let oldest = cache.keys.sorted().first else { return }
+        cache.removeValue(forKey: oldest)
+    }
+
+    private static func cacheKey(_ range: Range<Int64>) -> String {
+        "\(range.lowerBound)-\(range.upperBound)"
     }
 }

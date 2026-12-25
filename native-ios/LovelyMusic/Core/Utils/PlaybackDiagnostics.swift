@@ -12,6 +12,17 @@ final class PlaybackDiagnostics: @unchecked Sendable {
         case engineBuffering, engineStall, engineRecovery, engineLoadingTimeout
         case audioTransferProbe, audioTransferFailure
         case remoteNext, remotePrevious
+        case retryScheduled, retryBackoff, codecFallback, recoverySkip
+        case memoryWarning, terminationHint
+        case itemReplaced, urlRefreshStarted, urlRefreshEnded, playbackGap
+    }
+
+    enum SourceType: String, Codable, Sendable {
+        case direct, loopback, visionOSHLS, localOpus, localFile
+    }
+
+    enum ItemReplacementReason: String, Codable, Sendable {
+        case opusHandover, hlsEscalation, stallReload, aacFallback, remuxHandoff, trackChange
     }
     enum TransferStage: String, Codable, Sendable {
         case probe, fullDownload, initializationPrefix, segment, fileComplete, durationCheck
@@ -28,6 +39,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
                 case .resourceChanged: return .resourceChanged
                 case .invalidIndex: return .invalidIndex
                 case .durationMismatch: return .durationMismatch
+                case .rangeCapped: return .incompleteResource
                 }
             }
             return error is URLError ? .network : .other
@@ -85,6 +97,16 @@ final class PlaybackDiagnostics: @unchecked Sendable {
         let transferFailure: TransferFailure?
         let transferReceivedBytes: Int64?
         let transferExpectedBytes: Int64?
+        let recoveryAttempt: Int?
+        let retryDelaySeconds: TimeInterval?
+        let codec: String?
+        let sourceType: SourceType?
+        let itemReplacementReason: ItemReplacementReason?
+        let rangeIndex: Int?
+        let refreshDurationSeconds: TimeInterval?
+        let bufferedSeconds: TimeInterval?
+        let silenceSeconds: TimeInterval?
+        let routeChangeReason: String?
 
         init(phase: Phase, client: Client? = nil, videoID: String? = nil,
              httpStatus: Int? = nil, playabilityStatus: String? = nil, reason: Reason? = nil,
@@ -98,6 +120,12 @@ final class PlaybackDiagnostics: @unchecked Sendable {
               interruptionShouldResume: Bool? = nil,
               transferStage: TransferStage? = nil, transferFailure: TransferFailure? = nil,
               transferReceivedBytes: Int64? = nil, transferExpectedBytes: Int64? = nil,
+              recoveryAttempt: Int? = nil, retryDelaySeconds: TimeInterval? = nil,
+              codec: String? = nil, sourceType: SourceType? = nil,
+              itemReplacementReason: ItemReplacementReason? = nil,
+              rangeIndex: Int? = nil, refreshDurationSeconds: TimeInterval? = nil,
+              bufferedSeconds: TimeInterval? = nil, silenceSeconds: TimeInterval? = nil,
+              routeChangeReason: String? = nil,
               timestamp: Date = Date()) {
             self.timestamp = timestamp
             self.phase = phase
@@ -139,6 +167,19 @@ final class PlaybackDiagnostics: @unchecked Sendable {
             self.transferExpectedBytes = transferExpectedBytes.flatMap {
                 (0...1_000_000_000).contains($0) ? $0 : nil
             }
+            self.recoveryAttempt = recoveryAttempt.flatMap { (0...20).contains($0) ? $0 : nil }
+            self.retryDelaySeconds = retryDelaySeconds.flatMap { $0.isFinite && (0...120).contains($0) ? $0 : nil }
+            self.codec = codec.flatMap { ["aac", "opus"].contains($0) ? $0 : nil }
+            self.sourceType = sourceType
+            self.itemReplacementReason = itemReplacementReason
+            self.rangeIndex = rangeIndex.flatMap { (0...100_000).contains($0) ? $0 : nil }
+            self.refreshDurationSeconds = refreshDurationSeconds.flatMap { $0.isFinite && (0...120).contains($0) ? $0 : nil }
+            self.bufferedSeconds = bufferedSeconds.flatMap { $0.isFinite && (0...600).contains($0) ? $0 : nil }
+            self.silenceSeconds = silenceSeconds.flatMap { $0.isFinite && (0...600).contains($0) ? $0 : nil }
+            self.routeChangeReason = routeChangeReason.flatMap { reason in
+                let allowed = ["unknown", "newDeviceAvailable", "oldDeviceUnavailable", "categoryChange", "override", "wakeFromSleep", "noSuitableRouteForCategory", "routeConfigurationChange"]
+                return allowed.contains(reason) ? reason : nil
+            }
         }
 
         var sanitized: Self {
@@ -155,7 +196,13 @@ final class PlaybackDiagnostics: @unchecked Sendable {
                 interruptionShouldResume: interruptionShouldResume,
                 transferStage: transferStage, transferFailure: transferFailure,
                 transferReceivedBytes: transferReceivedBytes,
-                transferExpectedBytes: transferExpectedBytes, timestamp: timestamp)
+                transferExpectedBytes: transferExpectedBytes,
+              recoveryAttempt: recoveryAttempt, retryDelaySeconds: retryDelaySeconds,
+              codec: codec, sourceType: sourceType, itemReplacementReason: itemReplacementReason,
+              rangeIndex: rangeIndex, refreshDurationSeconds: refreshDurationSeconds,
+              bufferedSeconds: bufferedSeconds, silenceSeconds: silenceSeconds,
+              routeChangeReason: routeChangeReason,
+              timestamp: timestamp)
         }
     }
     struct Report: Codable {
@@ -169,9 +216,11 @@ final class PlaybackDiagnostics: @unchecked Sendable {
         let events: [Event]
         let lyricsLookupEvents: [LyricsLookupDiagnostics.Event]?
         let runtimeDiagnostics: [String]
+        let continuityEvents: [Event]?
     }
 
     static let capacity = 100
+    static let continuityCapacity = 240
     static let shared = PlaybackDiagnostics(fileURL:
         (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory)
@@ -180,6 +229,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
     private var exportURL: URL { fileURL.deletingLastPathComponent().appendingPathComponent("EvanTube-播放診斷.json") }
     private let lock = NSLock()
     private var entries: [Event] = []
+    private var continuityEntries: [Event] = []
     private var storageError = false
 
     init(fileURL: URL) {
@@ -196,6 +246,18 @@ final class PlaybackDiagnostics: @unchecked Sendable {
         }
     }
     var events: [Event] { lock.withLock { entries } }
+    /// Gap, refresh, and handover events live in their own ring so resolve
+    /// traffic cannot push them out of the 100-event playback ring.
+    func recordContinuity(_ event: Event) {
+        lock.withLock {
+            continuityEntries.append(event.sanitized)
+            if continuityEntries.count > Self.continuityCapacity {
+                continuityEntries.removeFirst(continuityEntries.count - Self.continuityCapacity)
+            }
+        }
+        record(event)
+    }
+
     func record(_ event: Event) {
         lock.withLock {
             entries.append(event.sanitized)
@@ -216,6 +278,7 @@ final class PlaybackDiagnostics: @unchecked Sendable {
                 try FileManager.default.removeItem(at: url)
             }
             entries.removeAll()
+            continuityEntries.removeAll()
             storageError = false
         }
     }
@@ -245,15 +308,16 @@ final class PlaybackDiagnostics: @unchecked Sendable {
     }
 
     func reportData() throws -> Data {
-        let snapshot = lock.withLock { (entries, storageError) }
+        let snapshot = lock.withLock { (entries, continuityEntries, storageError) }
         let report = Report(schemaVersion: 1,
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
             appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
             bundleID: Bundle.main.bundleIdentifier ?? "unknown",
             systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-            storageError: snapshot.1, playerSourceConfigured: SecretsProvider.hasPlayerSourceConfiguration,
+            storageError: snapshot.2, playerSourceConfigured: SecretsProvider.hasPlayerSourceConfiguration,
             events: snapshot.0, lyricsLookupEvents: LyricsLookupDiagnostics.shared.events,
-            runtimeDiagnostics: RuntimeDiagnosticLog.shared.snapshot())
+            runtimeDiagnostics: RuntimeDiagnosticLog.shared.snapshot(),
+            continuityEvents: snapshot.1)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

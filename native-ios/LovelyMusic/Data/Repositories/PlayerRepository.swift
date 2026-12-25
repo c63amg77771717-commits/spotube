@@ -63,6 +63,13 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
     // is rebuilt identically per song and per signed-URL refresh, so skip it
     // until the session changes instead of paying a failing round trip each time.
     private var sessionPlayerBadRequestContext: PlayerSessionContext?
+    /// Set after a direct adaptive URL still 403s the same range once it has
+    /// been re-signed. VisionOS then returns its HLS manifest instead of
+    /// another capped byte-range URL, including for later songs.
+    private var directAdaptiveRangeCapped = false
+    // One VisionOS mint after that client was rejected. A second rejection of
+    // the replacement URL must not start the same retry again.
+    private var visionOSLockoutRetryUsed: Set<String> = []
     private let candidateClock: @Sendable () -> Date
     private static let candidateTTL: TimeInterval = 5 * 60
     private static let maximumCandidateVideos = 64
@@ -178,6 +185,18 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         candidateStates[videoId] = state
     }
 
+    func noteDirectAdaptiveRangeCap() {
+        candidateLock.lock()
+        directAdaptiveRangeCapped = true
+        candidateLock.unlock()
+    }
+
+    private func directRangeIsCapped() -> Bool {
+        candidateLock.lock()
+        defer { candidateLock.unlock() }
+        return directAdaptiveRangeCapped
+    }
+
     func reportPlaybackCandidateSuccess(videoId: String, streamURL: String) {
         let now = candidateClock()
         candidateLock.lock()
@@ -189,6 +208,7 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         }
         guard !matching.isEmpty else { return }
         state.rejected.removeAll()
+        visionOSLockoutRetryUsed.remove(videoId)
         state.version = nextCandidateVersion()
         state.observed = matching
         state.expiresAt = now.addingTimeInterval(Self.candidateTTL)
@@ -209,8 +229,10 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                sessionContext.generation < current.generation { return nil }
             candidateSessionContext = sessionContext
             candidateStates.removeAll()
+            visionOSLockoutRetryUsed.removeAll()
         }
         pruneCandidateStates(now: now)
+        visionOSLockoutRetryUsed = visionOSLockoutRetryUsed.intersection(candidateStates.keys)
         if var state = candidateStates[videoId] {
             state.lastAccess = now
             candidateStates[videoId] = state
@@ -219,6 +241,7 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         if candidateStates.count >= Self.maximumCandidateVideos,
            let oldest = candidateStates.min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key {
             candidateStates.removeValue(forKey: oldest)
+            visionOSLockoutRetryUsed.remove(oldest)
         }
         let state = CandidateState(
             version: nextCandidateVersion(),
@@ -313,7 +336,11 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
 
             // Start with this user's own iOS session. Preserve the exact HTTP
             // failure; a missing optional alternate-client key is not the cause.
-            if !isAnonymous && !rejected.contains(.session)
+            if !isAnonymous && directRangeIsCapped() {
+                // A capped direct range already failed for this process.
+                // Later songs stay on VisionOS HLS instead of another direct URL,
+                // including a signed-in session URL.
+            } else if !isAnonymous && !rejected.contains(.session)
                 && sessionPlayerHadBadRequest(sessionContext) {
                 lastSessionFailure = .httpError(statusCode: 400)
             } else if !isAnonymous && !rejected.contains(.session) {
@@ -354,7 +381,12 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                             videoID: videoId,
                             hlsAvailable: descriptor.mimeType == "application/x-mpegURL"
                         ))
-                        if needsPublicWebFallback &&
+                        if descriptor.mimeType == "application/x-mpegURL",
+                           directRangeIsCapped() {
+                            // Direct ranges already failed past the cutoff.
+                            // HLS is the source that can continue the song.
+                            return ResolvedAudioCandidate(descriptor: descriptor, client: .visionOS)
+                        } else if needsPublicWebFallback &&
                             descriptor.mimeType == "application/x-mpegURL" {
                             // This may be a 69-second live DVR window. Keep it only
                             // as a last resort while we try the full public AAC source.
@@ -379,6 +411,10 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 }
             }
 
+            if directRangeIsCapped(), let pendingHLS {
+                return ResolvedAudioCandidate(descriptor: pendingHLS, client: .visionOS)
+            }
+
             if needsPublicWebFallback {
                 // Use the same runtime public WEB_REMIX configuration as
                 // anonymous search. No Google Drive OAuth credentials or
@@ -390,6 +426,18 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                     descriptorError: &lastDescriptorError
                 ) {
                     return ResolvedAudioCandidate(descriptor: result, client: .webRemix)
+                }
+                // A signed-in install with no private player keys uses this
+                // same public WEB_REMIX request. If VisionOS was rejected and
+                // WEB_REMIX cannot play the video, mint one fresh VisionOS URL.
+                // Guests do not take this retry: their next candidate is the
+                // IOS session, and a rejected guest source stays rejected.
+                if !isAnonymous, let recovered = try await retryVisionOSAfterLockout(
+                    videoId: videoId, quality: quality, rejected: rejected,
+                    needsPublicWebFallback: true, pendingHLS: &pendingHLS,
+                    playabilityReason: &lastPlayabilityReason
+                ) {
+                    return recovered
                 }
                 // Keep guest iOS only as a final compatibility candidate after
                 // both public sources have been tried. It shares the same
@@ -426,6 +474,10 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 throw InnerTubeError.noStreamAvailable
             }
 
+            if directRangeIsCapped(), let pendingHLS {
+                return ResolvedAudioCandidate(descriptor: pendingHLS, client: .visionOS)
+            }
+
             // Reset session before trying fallback clients
             if !rejected.contains(.ios) || !rejected.contains(.webRemix) {
                 Log.player.info("Primary client failed, resetting session for fallback chain")
@@ -450,6 +502,14 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
                 descriptorError: &lastDescriptorError
             ) {
                 return ResolvedAudioCandidate(descriptor: result, client: .webRemix)
+            }
+
+            if let recovered = try await retryVisionOSAfterLockout(
+                videoId: videoId, quality: quality, rejected: rejected,
+                needsPublicWebFallback: false, pendingHLS: &pendingHLS,
+                playabilityReason: &lastPlayabilityReason
+            ) {
+                return recovered
             }
 
             Log.player.error("All player clients exhausted")
@@ -741,6 +801,55 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
         return String((0..<16).compactMap { _ in chars.randomElement() }.prefix(16))
     }
 
+    private func claimVisionOSLockoutRetry(videoId: String) -> Bool {
+        candidateLock.lock()
+        defer { candidateLock.unlock() }
+        return visionOSLockoutRetryUsed.insert(videoId).inserted
+    }
+
+    /// Signed-in fallback only. VisionOS was skipped because its previous media
+    /// URL failed. Mint one fresh URL when every later client also failed.
+    /// Anonymous resolves never call this: their order stays VisionOS,
+    /// WEB_REMIX, then the guest session.
+    private func retryVisionOSAfterLockout(
+        videoId: String,
+        quality: AudioQuality,
+        rejected: Set<AudioCandidateClient>,
+        needsPublicWebFallback: Bool,
+        pendingHLS: inout StreamDescriptor?,
+        playabilityReason: inout String?
+    ) async throws -> ResolvedAudioCandidate? {
+        guard rejected.contains(.visionOS), claimVisionOSLockoutRetry(videoId: videoId) else {
+            return nil
+        }
+        do {
+            guard let descriptor = try await extractHLSDescriptor(
+                videoId: videoId, quality: quality
+            ) else { return nil }
+            PlaybackDiagnostics.shared.record(.init(
+                phase: .streamResolved, client: .visionOS,
+                videoID: videoId,
+                hlsAvailable: descriptor.mimeType == "application/x-mpegURL"
+            ))
+            if needsPublicWebFallback && descriptor.mimeType == "application/x-mpegURL" {
+                pendingHLS = descriptor
+                return ResolvedAudioCandidate(descriptor: descriptor, client: .visionOS)
+            }
+            return ResolvedAudioCandidate(descriptor: descriptor, client: .visionOS)
+        } catch let failure as PlayabilityFailure {
+            if Self.isExplicitAuthenticationFailure(failure.reason) {
+                throw InnerTubeError.videoUnavailable(reason: failure.reason)
+            }
+            playabilityReason = failure.reason
+            return nil
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Log.player.warning("VisionOS retry after candidate lockout failed")
+            return nil
+        }
+    }
+
     /// Prefer the full adaptive AAC asset. Only fall back to HLS when no
     /// validated AAC URL exists; HLS durations are checked by AudioEngine.
     private func extractHLSDescriptor(
@@ -771,7 +880,8 @@ final class PlayerRepository: PlayerRepositoryProtocol, @unchecked Sendable {
            let fullAudio = try? StreamDescriptorResolver.resolve(
                videoID: videoId, format: format,
                expiresAt: mapped.expiresAt, requestHeaders: [:]
-           ) {
+           ),
+           !directRangeIsCapped() || response.streamingData?.hlsManifestUrl == nil {
             Log.player.info(
                 "[VISIONOS] Full AAC selected, itag=\(fullAudio.itag) totalBytes=\(fullAudio.contentLength ?? 0)"
             )

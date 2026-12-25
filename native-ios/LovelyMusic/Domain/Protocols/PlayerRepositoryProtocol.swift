@@ -13,11 +13,15 @@ protocol PlayerRepositoryProtocol {
     func reportPlaybackCandidateFailure(videoId: String, streamURL: String)
     /// Clear temporary candidate exclusions after this exact stream really plays.
     func reportPlaybackCandidateSuccess(videoId: String, streamURL: String)
+    /// Direct adaptive ranges stopped being served after a fresh signature.
+    /// Later resolves should use a source that can play the rest of the song.
+    func noteDirectAdaptiveRangeCap()
 }
 
 extension PlayerRepositoryProtocol {
     func reportPlaybackCandidateFailure(videoId: String, streamURL: String) {}
     func reportPlaybackCandidateSuccess(videoId: String, streamURL: String) {}
+    func noteDirectAdaptiveRangeCap() {}
 
     func resolveStreamDescriptor(
         videoId: String,

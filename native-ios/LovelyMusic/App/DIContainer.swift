@@ -275,6 +275,9 @@ final class DIContainer {
         self.audioEngine.onStreamCandidateSuccess = { [playerRepo] sourceID, streamURL in
             playerRepo.reportPlaybackCandidateSuccess(videoId: sourceID, streamURL: streamURL)
         }
+        self.audioEngine.onDirectAdaptiveRangeCap = { [playerRepo] in
+            playerRepo.noteDirectAdaptiveRangeCap()
+        }
         self.audioEngine.contextualVideoStreamURLResolver = { [playerRepo, sourceStore, scopedSourceStore] song in
             try await scopedSourceStore.resolve(song: song, legacy: { sourceStore.sourceID(for: $0) }) { sourceID in
                 try await playerRepo.resolveVideoStreamURL(videoId: sourceID)
